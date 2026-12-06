@@ -1,485 +1,283 @@
 import { supabase } from "@/lib/supabaseClient";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo, useCallback, type CSSProperties } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
-import { Input } from "@/components/ui/input";
-import { Card } from "@/components/ui/card";
 import CgpaCard from "@/components/CgpaCard";
-import SgpaCard from "@/components/SgpaCard";
-import { LogOut, Plus, Trash } from "lucide-react";
+import CgpaProgress, { type ProgressPoint } from "@/components/CgpaProgress";
+import SgpaCard, { CourseRow } from "@/components/SgpaCard";
+import { TokenBar } from "@/components/plate";
+import { CourseDialog, SemesterDialog, type CourseDraft } from "@/components/EditDialogs";
+import { LogOut, Plus } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger, } from "@/components/ui/alert-dialog"
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
-import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 
-import { addCourse, addSemester, deleteCourse, deleteSemester, getCourses, getSemesters, updateCourse, updateSemester } from "@/services/sem";
+import { addCourse, addSemester, deleteCourse, deleteSemester, getCourses, getSemesters, updateCourse, updateSemester, type courseInfo, type semInfo } from "@/services/sem";
+import { computeGpa, countedCredits, formatCredits, formatGpa } from "@/lib/grades";
 
-type semInfo = {
-    id: string,
-    name: string,
-    created_at: string,
-    user_id: string
-}
+type SemDialogState = { open: boolean, mode: "add" | "update", sem?: semInfo };
+type CourseDialogState = { open: boolean, mode: "add" | "update", semId: string, course?: courseInfo };
 
-type courseInfo = {
-    id: string,
-    name: string,
-    created_at: string,
-    user_id: string,
-    sem: string,
-    credits: string,
-    grade: string,
-}
-
-const gradeToAc: Record<string, number> = {
-    " ": -1,
-    "S": 10,
-    "A": 9,
-    "B": 8,
-    "C": 7,
-    "D": 6,
-    "E": 5,
-    "F": 0,
-    "N": 0,
-} 
 
 function Home() {
     const [name, setName] = useState<string | null>(null);
-    const [newSem, setNewSem] = useState<semInfo>({id: "", name:"", created_at:"", user_id:""})
-    const [newCourse, setNewCourse] = useState<courseInfo>({id: "", name: "", created_at: "", user_id: "", sem: "", credits: "", grade: ""})
     const [semItems, setSemItems] = useState<semInfo[]>([]);
     const [courseItems, setCourseItems] = useState<courseInfo[]>([]);
+    const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+    const [activeSem, setActiveSem] = useState<string>("");
+
+    const [semDialog, setSemDialog] = useState<SemDialogState>({ open: false, mode: "add" });
+    const [courseDialog, setCourseDialog] = useState<CourseDialogState>({ open: false, mode: "add", semId: "" });
 
     const navigate = useNavigate();
 
-    useEffect(() => {
-
-        const checkAuth = async () => {
-
-            const { data: { session } } = await supabase.auth.getSession();
-
-            if (session?.user) {
-                const user = session?.user;
-                setName(
-                    user.user_metadata.full_name ||
-                    user.user_metadata.name ||
-                    user.user_metadata.preferred_username ||
-                    null
-                );
-            }
-
-            if (!session) {
-                navigate("/login");
-            }
+    const load = useCallback(async () => {
+        try {
+            const [sems, courses] = await Promise.all([getSemesters(), getCourses()]);
+            setSemItems(sems);
+            setCourseItems(courses);
+            setStatus("ready");
+        } catch {
+            setStatus("error");
         }
-
-        checkAuth();
     }, []);
 
     useEffect(() => {
-        const fetchData = async () => {
-            setSemItems((await getSemesters()) ?? []);
-        }
-        fetchData();
-    }, [semItems]);
+        const checkAuth = async () => {
+            const { data: { session } } = await supabase.auth.getSession();
 
-    useEffect(() => {
-        const fetchData = async () => {
-            setCourseItems((await getCourses()) ?? []);
+            if (!session) {
+                navigate("/login");
+                return;
+            }
+
+            const meta = session.user.user_metadata;
+            setName(meta.full_name || meta.name || meta.preferred_username || null);
+            load();
         }
-        fetchData();
-    }, [courseItems]);
+
+        checkAuth();
+    }, [navigate, load]);
+
+    // Newest semester first; sorted copies so state is never mutated during render.
+    const semesters = useMemo(
+        () => [...semItems].sort((a, b) => b.created_at.localeCompare(a.created_at)),
+        [semItems],
+    );
+
+    // Courses whose semester is gone must not count toward the CGPA.
+    const liveCourses = useMemo(() => {
+        const ids = new Set(semItems.map(s => s.id));
+        return courseItems.filter(c => ids.has(c.sem));
+    }, [semItems, courseItems]);
+
+    const coursesBySem = useMemo(() => {
+        const map = new Map<string, courseInfo[]>();
+        for (const c of [...liveCourses].sort((a, b) => a.created_at.localeCompare(b.created_at))) {
+            map.set(c.sem, [...(map.get(c.sem) ?? []), c]);
+        }
+        return map;
+    }, [liveCourses]);
+
+    // The CGPA as it stood after each semester, oldest first. A semester with no
+    // graded courses yet adds no point: the CGPA did not move.
+    const progression = useMemo<ProgressPoint[]>(() => {
+        const points: ProgressPoint[] = [];
+        const toDate: courseInfo[] = [];
+        for (const s of [...semesters].reverse()) {
+            toDate.push(...(coursesBySem.get(s.id) ?? []));
+            const gpa = computeGpa(toDate);
+            if (gpa !== null && (coursesBySem.get(s.id) ?? []).some(c => computeGpa([c]) !== null)) {
+                points.push({ id: s.id, name: s.name, cgpa: gpa, credits: countedCredits(toDate) });
+            }
+        }
+        return points;
+    }, [semesters, coursesBySem]);
+
+    // Keep a valid tab selected as semesters come and go.
+    useEffect(() => {
+        if (semesters.length && !semesters.some(s => s.id === activeSem)) {
+            setActiveSem(semesters[0].id);
+        }
+    }, [semesters, activeSem]);
 
     const handleLogout = async () => {
         await supabase.auth.signOut();
         navigate("/login");
     };
 
-    const handleNewSem = async () => {
-        await addSemester(newSem);
-    };
+    const editingSem = semDialog.sem;
+    const editingCourse = courseDialog.course;
+    const courseInitial = useMemo<CourseDraft | undefined>(
+        () => editingCourse ? { name: editingCourse.name, grade: editingCourse.grade, credits: editingCourse.credits } : undefined,
+        [editingCourse],
+    );
+    const courseSemName = semItems.find(s => s.id === courseDialog.semId)?.name ?? "";
 
-    const handleNewCourse = async () => {
-        await addCourse(newCourse);
-    };
-
-    const handleUpdateSemester = async () => {
-        await updateSemester(newSem);
-    }
-
-    const handleUpdateCourse = async () => {
-        await updateCourse(newCourse);
-    }
-
-    const handleDeleteSemester = async () => {
-        await deleteSemester(newSem);
-    }
-
-    const handleDeleteCourse = async () => {
-        await deleteCourse(newCourse);
-    }
-    
+    const loading = status === "loading";
+    const reveal = (i: number) => ({ "--i": i } as CSSProperties);
+    const openAddSemester = () => setSemDialog({ open: true, mode: "add" });
 
     return (
-        <div className="w-screen h-[98vh] py-6 max-w-[1200px] mx-auto overflow-scroll">
-            <div className="flex justify-between mx-6">
-                <p className="text-xl font-bold">hello {name?.toLowerCase()} 👋</p>
-                <Button variant="outline" onClick={handleLogout}>
-                    <LogOut />
+        <div className="mx-auto min-h-dvh max-w-[1200px]">
+            <TokenBar>
+                <span className="truncate normal-case tracking-[0.04em] text-[13px] font-sans">
+                    {name ? `hello ${name.toLowerCase()} 👋` : "hello 👋"}
+                </span>
+                <Button variant="ghost" size="sm" onClick={handleLogout} className="-mr-3 h-11">
+                    <LogOut aria-hidden />
+                    log out
                 </Button>
-            </div>
+            </TokenBar>
 
-            <CgpaCard
-                cg={ String(( courseItems.filter(c => c.credits!="" && c.credits!=" " && c.grade!="" && c.grade!=" ").reduce((sum, course) => sum+(Number(course.credits)*gradeToAc[course.grade]), 0) / Math.max(courseItems.filter(c => c.credits!="" && c.grade!="").reduce((sum, course) => sum+Number(course.credits), 0), 1) ).toFixed(2)) }
-                creds={String(courseItems.filter(c => c.credits!="" && c.credits!=" " && c.grade!="" && c.grade!=" ").reduce((sum, course) => sum+Number(course.credits), 0))} 
-            />
-
-            <Tabs defaultValue="0" >
-                <TabsList className="overflow-scroll bg-background p-0 rounded-none w-full h-1/6 my-6 mb-5 grid grid-cols-[4fr_1fr]">
-                    <div className="flex overflow-scroll">
-
-                        {
-                            semItems.sort((a, b) => a.created_at.localeCompare(b.created_at)).reverse().map((s, index) => (
-                                <TabsTrigger
-                                    className="w-full min-w-[120px] rounded-none p-4 pt-2 border-0 border-b-[2px] !bg-background data-[state=active]:!border-neutral-400"
-                                    value={index.toLocaleString()} id={s.id} key={s.id}>
-                                    {s.name}
-                                </TabsTrigger>        
-                            ))
-                        }
-
+            <div className="grid grid-cols-1 gap-12 px-5 pt-12 pb-16 sm:px-8 lg:grid-cols-12 lg:gap-8">
+                <aside data-reveal style={reveal(0)} className="mb-6 lg:col-span-5 lg:mb-0">
+                    <div className="lg:sticky lg:top-12">
+                        <CgpaCard
+                            cg={loading ? "–" : formatGpa(computeGpa(liveCourses))}
+                            creds={loading ? "–" : formatCredits(countedCredits(liveCourses))}
+                        >
+                            {status === "ready" && progression.length > 0 && <CgpaProgress points={progression} />}
+                        </CgpaCard>
                     </div>
-                    
-                    <Dialog>
-                        <form className="w-full grid place-items-end pr-6">
-                            <DialogTrigger asChild>
-                                <Button variant="outline" className="cursor-pointer grid place-items-center">
-                                    <Plus />
-                                </Button>
-                            </DialogTrigger>
+                </aside>
 
-                            <DialogContent>
-                                <DialogHeader>
-                                    <DialogTitle className="text-left">new semester</DialogTitle>
-                                    <DialogDescription className="text-left">this action adds a new semester to your tracker</DialogDescription>
-                                </DialogHeader>
-                                <div>
-                                    <Label className="pb-2">name</Label>
-                                    <Input value={newSem.name} onChange={(e) => setNewSem(prev => ({...prev, name: e.target.value}))} type="text" placeholder="fall 2025"/>
+                <main className="min-w-0 lg:col-span-6 lg:col-start-7">
+                    {status === "error" && (
+                        <div role="alert" className="flex items-center justify-between gap-4 border border-destructive px-4 py-3">
+                            <p className="text-sm">couldn't load your semesters. check your connection.</p>
+                            <Button variant="outline" size="sm" onClick={() => { setStatus("loading"); load(); }}>retry</Button>
+                        </div>
+                    )}
+
+                    {loading && (
+                        <div aria-busy className="grid gap-3">
+                            <p className="label-caps text-muted-foreground">loading your semesters…</p>
+                            <div className="dot-matrix h-40 opacity-60" />
+                        </div>
+                    )}
+
+                    {status === "ready" && semesters.length === 0 && (
+                        <div data-reveal style={reveal(1)} className="grid gap-6">
+                            <div aria-hidden className="dot-matrix h-28" />
+                            <h2 className="text-[clamp(2rem,8vw,3rem)] leading-none tracking-[-0.03em]">no semesters yet</h2>
+                            <p className="max-w-[38ch] text-muted-foreground">add your first semester, then its courses. your cgpa fills in on the plate as grades come in.</p>
+                            <Button size="lg" className="justify-self-start" onClick={openAddSemester}>
+                                <Plus aria-hidden />
+                                add semester
+                            </Button>
+                        </div>
+                    )}
+
+                    {status === "ready" && semesters.length > 0 && (
+                        <Tabs value={activeSem} onValueChange={setActiveSem} className="gap-0">
+                            <div data-reveal style={reveal(1)} className="flex items-stretch border-b border-border">
+                                <TabsList aria-label="semesters" className="edge-fade h-auto flex-1 snap-x snap-mandatory justify-start overflow-x-auto rounded-none bg-transparent p-0 pr-10">
+                                    {semesters.map((s) => (
+                                        <TabsTrigger
+                                            key={s.id}
+                                            value={s.id}
+                                            className="h-auto min-w-[112px] flex-none snap-start flex-col items-start gap-1 rounded-none border-0 border-r border-r-border border-b-2 border-b-transparent px-3 pt-2 pb-3 text-muted-foreground shadow-none transition-colors hover:text-foreground data-[state=active]:border-b-foreground data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none dark:data-[state=active]:bg-transparent dark:data-[state=active]:border-b-foreground"
+                                        >
+                                            <span className="label-caps max-w-[9rem] truncate normal-case tracking-[0.04em]">{s.name}</span>
+                                            <span className="figure text-2xl leading-none font-normal tracking-[-0.02em]">
+                                                {formatGpa(computeGpa(coursesBySem.get(s.id) ?? []))}
+                                            </span>
+                                        </TabsTrigger>
+                                    ))}
+                                </TabsList>
+                                <div className="flex items-center border-l border-border pl-2">
+                                    <Button variant="ghost" size="icon" aria-label="add semester" onClick={openAddSemester}>
+                                        <Plus aria-hidden />
+                                    </Button>
                                 </div>
-                                <DialogFooter className="flex flex-row justify-end">
-                                    <DialogClose asChild className="w-1/4">
-                                        <Button variant="outline">cancel</Button>
-                                    </DialogClose>
-                                    <DialogClose asChild className="w-1/4">
-                                        <Button onClick={handleNewSem}>add</Button>
-                                    </DialogClose>
-                                </DialogFooter>
-                            </DialogContent>
-                        </form>
-                    </Dialog>
-                </TabsList>
+                            </div>
 
-                {
-                    semItems.sort((a, b) => a.created_at.localeCompare(b.created_at)).reverse().map((s, index) => (
-                        <TabsContent className="mx-6 flex flex-col justify-center gap-4" key={s.id} value={index.toLocaleString()}>
-                            
-                            <Dialog>
-                                <form className="w-full grid place-items-end">
-                                    <DialogTrigger asChild>
-                                        <div className="w-full" onClick={() => setNewSem(prev => ({...prev, id: s.id, name: s.name}))}>
-                                            <SgpaCard 
-                                            name={s.name} 
-                                            cg={ String( (0+courseItems.filter(c => c.sem==s.id).filter(c => c.credits!="" && c.credits!=" " && c.grade!="" && c.grade!=" ").reduce((sum, course) => sum+(Number(course.credits)*gradeToAc[course.grade]), 0) / Math.max(courseItems.filter(c => c.sem==s.id).filter(c => c.credits!="" && c.grade!="").reduce((sum, course) => sum+Number(course.credits), 0), 1)).toFixed(2) ) }
-                                            creds={String(courseItems.filter(c => c.sem==s.id).filter(c => c.credits!="" && c.credits!=" " && c.grade!="" && c.grade!=" ").reduce((sum, course) => sum+Number(course.credits), 0))}
+                            {semesters.map((s) => {
+                                const courses = coursesBySem.get(s.id) ?? [];
+                                return (
+                                    <TabsContent key={s.id} value={s.id} className="pt-10">
+                                        <div data-reveal style={reveal(0)}>
+                                            <SgpaCard
+                                                name={s.name}
+                                                sgpa={formatGpa(computeGpa(courses))}
+                                                creds={formatCredits(countedCredits(courses))}
+                                                onEdit={() => setSemDialog({ open: true, mode: "update", sem: s })}
                                             />
                                         </div>
-                                    </DialogTrigger>
 
-                                    <DialogContent>
-                                        <DialogHeader>
-                                            <DialogTitle className="text-left">update semester</DialogTitle>
-                                            <DialogDescription className="text-left">this action updates the semester </DialogDescription>
-                                        </DialogHeader>
-                                        <div className="flex flex-col gap-3">
-                                            <div>
-                                                <Label className="pb-2">name</Label>
-                                                <Input 
-                                                    value={newSem.name} 
-                                                    onChange={(e) => setNewSem(prev => ({...prev, name: e.target.value}))}
-                                                    type="text" placeholder="calculus"
-                                                    className="text-sm"
-                                                />
+                                        <div className="mt-6">
+                                            <div className="grid grid-cols-[3rem_1fr_4.5rem] gap-3 px-1 pb-2 label-caps text-muted-foreground">
+                                                <span>cr</span><span>course</span><span className="justify-self-end pr-2">grade</span>
                                             </div>
-                                        
-                                        </div>
-                                        <DialogFooter className="flex flex-row !justify-between">
-                                            <DialogClose asChild className="">
-                                                <AlertDialog>
-                                                    <AlertDialogTrigger asChild>
-                                                        <Button variant="outline"><Trash /></Button>
-                                                    </AlertDialogTrigger>
-                                                    <AlertDialogContent>
-                                                        <AlertDialogHeader>
-                                                        <AlertDialogTitle>delete {s.name}?</AlertDialogTitle>
-                                                        <AlertDialogDescription>
-                                                            this action cannot be undone
-                                                        </AlertDialogDescription>
-                                                        </AlertDialogHeader>
-                                                        <AlertDialogFooter>
-                                                        <AlertDialogCancel>cancel</AlertDialogCancel>
-                                                        <AlertDialogAction onClick={handleDeleteSemester}>delete</AlertDialogAction>
-                                                        </AlertDialogFooter>
-                                                    </AlertDialogContent>
-                                                </AlertDialog>
-                                            </DialogClose>
-                                            <div className="flex flex-row justify-end w-1/2 gap-3">
-                                                <DialogClose asChild className="w-1/2">
-                                                    <Button variant="outline">cancel</Button>
-                                                </DialogClose>
-                                                <DialogClose asChild className="w-1/2">
-                                                    <Button onClick={handleUpdateSemester}>update</Button>
-                                                </DialogClose>
-                                            </div>
-                                        </DialogFooter>
-                                    </DialogContent>
-                                </form>
-                            </Dialog>  
-
-                            
-                            <div className="course-list flex flex-col gap-4">
-                                
-                                <p className="text-sm mt-2 font-medium">Courses</p>
-                                
-                                {
-                                    courseItems.filter(c => c.sem==s.id).sort((a, b) => a.created_at.localeCompare(b.created_at)).map((c) => (
-                                        <Dialog>
-                                            <form className="w-full grid place-items-end">
-                                                <DialogTrigger asChild>
-                                                    <Card className="p-3 grid grid-cols-[70px_1fr_70px] gap-5 w-full cursor-pointer" key={c.id} onClick={() => setNewCourse(prev => ({...prev, id: c.id, name: c.name, credits: c.credits, grade: c.grade}))}>
-                                                        <div className="cl-item-credits grid place-items-center pb-1">
-                                                            <p className="text-2xl font-medium">{(c.credits!=" ")&&(c.credits!="") ? c.credits : "-"}</p>
-                                                            <p className="text-xs">credits</p>
-                                                        </div>
-                                                        <div className="cl-item-name text-sm flex items-center">
-                                                            <p className="text-center w-full">
-                                                            {c.name}
-                                                            </p>
-                                                        </div>
-                                                        <div className="cli-item-grade grid place-items-center">
-                                                            <p className="text-2xl font-medium">{(c.grade!=" ")&&(c.grade!="") ? c.grade : "-"}</p>
-                                                            <p className="text-xs">grade</p>
-                                                        </div>
-                                                    </Card> 
-                                                </DialogTrigger>
-
-                                                <DialogContent>
-                                                    <DialogHeader>
-                                                        <DialogTitle className="text-left">update course</DialogTitle>
-                                                        <DialogDescription className="text-left">this action updates the course </DialogDescription>
-                                                    </DialogHeader>
-                                                    <div className="flex flex-col gap-3">
-                                                        <div>
-                                                            <Label className="pb-2">name</Label>
-                                                            <Input 
-                                                                value={newCourse.name} 
-                                                                onChange={(e) => setNewCourse(prev => ({...prev, name: e.target.value}))}
-                                                                type="text" placeholder="calculus"
-                                                                className="text-sm"
-                                                            />
-                                                        </div>
-
-                                                        <div className="grid grid-cols-2 gap-3">
-                                                            <div>
-                                                                <Label className="pb-2">grade</Label>
-                                                                <Select
-                                                                    value={newCourse.grade}
-                                                                    onValueChange={(val) => setNewCourse(prev => ({...prev, grade: val}))}
-                                                                >
-                                                                    <SelectTrigger className="w-full">
-                                                                        <SelectValue placeholder="grade" />
-                                                                    </SelectTrigger>
-                                                                    <SelectContent>
-                                                                        <SelectGroup>
-                                                                            <SelectItem value=" ">Grade</SelectItem>
-                                                                            <SelectItem value="S">S</SelectItem>
-                                                                            <SelectItem value="A">A</SelectItem>
-                                                                            <SelectItem value="B">B</SelectItem>
-                                                                            <SelectItem value="C">C</SelectItem>
-                                                                            <SelectItem value="D">D</SelectItem>
-                                                                            <SelectItem value="E">E</SelectItem>
-                                                                            <SelectItem value="F">F</SelectItem>
-                                                                            <SelectItem value="N">N</SelectItem>
-                                                                        </SelectGroup>
-                                                                    </SelectContent>
-                                                                </Select>
-                                                            </div>
-
-                                                            <div>
-                                                                <Label className="pb-2">credits</Label>
-                                                                <Select
-                                                                    value={newCourse.credits}
-                                                                    onValueChange={(val) => setNewCourse(prev => ({...prev, credits: val}))}
-                                                                >
-                                                                    <SelectTrigger className="w-full">
-                                                                        <SelectValue placeholder="credits" />
-                                                                    </SelectTrigger>
-                                                                    <SelectContent>
-                                                                        <SelectGroup>
-                                                                            <SelectItem value=" ">Credits</SelectItem>
-                                                                            <SelectItem value="1">1</SelectItem>
-                                                                            <SelectItem value="1.5">1.5</SelectItem>
-                                                                            <SelectItem value="2">2</SelectItem>
-                                                                            <SelectItem value="3">3</SelectItem>
-                                                                            <SelectItem value="4">4</SelectItem>
-                                                                            <SelectItem value="5">5</SelectItem>
-                                                                            <SelectItem value="20">20</SelectItem>
-                                                                        </SelectGroup>
-                                                                    </SelectContent>
-                                                                </Select>
-                                                            </div>
-                                                        </div>
-                                                    
+                                            <div className="border-t border-border">
+                                                {courses.length === 0 && (
+                                                    <div className="grid grid-cols-[1fr_auto] items-center gap-6 border-b border-border py-6">
+                                                        <p className="text-muted-foreground">no courses in {s.name} yet.</p>
+                                                        <div aria-hidden className="dot-matrix h-12 w-24" />
                                                     </div>
-                                                    <DialogFooter className="flex flex-row !justify-between">
-                                                        <DialogClose asChild className="">
-                                                            <AlertDialog>
-                                                                <AlertDialogTrigger asChild>
-                                                                    <Button variant="outline"><Trash /></Button>
-                                                                </AlertDialogTrigger>
-                                                                <AlertDialogContent>
-                                                                    <AlertDialogHeader>
-                                                                    <AlertDialogTitle>delete {c.name} from {s.name}?</AlertDialogTitle>
-                                                                    <AlertDialogDescription>
-                                                                        this action cannot be undone
-                                                                    </AlertDialogDescription>
-                                                                    </AlertDialogHeader>
-                                                                    <AlertDialogFooter>
-                                                                    <AlertDialogCancel>cancel</AlertDialogCancel>
-                                                                    <AlertDialogAction onClick={handleDeleteCourse}>delete</AlertDialogAction>
-                                                                    </AlertDialogFooter>
-                                                                </AlertDialogContent>
-                                                            </AlertDialog>
-                                                        </DialogClose>
-                                                        <div className="flex flex-row justify-end w-1/2 gap-3">
-                                                            <DialogClose asChild className="w-1/2">
-                                                                <Button variant="outline">cancel</Button>
-                                                            </DialogClose>
-                                                            <DialogClose asChild className="w-1/2">
-                                                                <Button onClick={handleUpdateCourse}>update</Button>
-                                                            </DialogClose>
-                                                        </div>
-                                                    </DialogFooter>
-                                                </DialogContent>
-                                            </form>
-                                        </Dialog>                                 
-                                    ))
-                                }
-
-                            </div>
-                            
-                            {/* add course button implementation */}
-                            <Dialog>
-                                <form className="w-full grid place-items-end">
-                                    <DialogTrigger asChild>
-                                        <Button className="cursor-pointer bg-background mx-auto" variant="outline" 
-                                        onClick={() => setNewCourse(prev => ({...prev, sem: s.id}))}>
-                                            <Plus />
-                                            add course
-                                        </Button>
-                                    </DialogTrigger>
-
-                                    <DialogContent>
-                                        <DialogHeader>
-                                            <DialogTitle className="text-left">new course</DialogTitle>
-                                            <DialogDescription className="text-left">this action adds a new course to your tracker</DialogDescription>
-                                        </DialogHeader>
-                                        <div className="flex flex-col gap-3">
-                                            <div>
-                                                <Label className="pb-2">name</Label>
-                                                <Input 
-                                                    value={newCourse.name} 
-                                                    onChange={(e) => setNewCourse(prev => ({...prev, name: e.target.value}))}
-                                                    type="text" placeholder="calculus"
-                                                    className="text-sm"
-                                                />
+                                                )}
+                                                {courses.map((c, i) => (
+                                                    <div key={c.id} data-reveal style={reveal(i + 1)}>
+                                                        <CourseRow
+                                                            name={c.name}
+                                                            credits={c.credits}
+                                                            grade={c.grade}
+                                                            onClick={() => setCourseDialog({ open: true, mode: "update", semId: s.id, course: c })}
+                                                        />
+                                                    </div>
+                                                ))}
                                             </div>
-
-                                            <div className="grid grid-cols-2 gap-3">
-                                                <div>
-                                                    <Label className="pb-2">grade</Label>
-                                                    <Select
-                                                        value={newCourse.grade}
-                                                        onValueChange={(val) => setNewCourse(prev => ({...prev, grade: val}))}
-                                                    >
-                                                        <SelectTrigger className="w-full">
-                                                            <SelectValue placeholder="grade" />
-                                                        </SelectTrigger>
-                                                        <SelectContent>
-                                                            <SelectGroup>
-                                                                <SelectItem value=" ">Grade</SelectItem>
-                                                                <SelectItem value="S">S</SelectItem>
-                                                                <SelectItem value="A">A</SelectItem>
-                                                                <SelectItem value="B">B</SelectItem>
-                                                                <SelectItem value="C">C</SelectItem>
-                                                                <SelectItem value="D">D</SelectItem>
-                                                                <SelectItem value="E">E</SelectItem>
-                                                                <SelectItem value="F">F</SelectItem>
-                                                                <SelectItem value="N">N</SelectItem>
-                                                            </SelectGroup>
-                                                        </SelectContent>
-                                                    </Select>
-                                                </div>
-
-                                                <div>
-                                                    <Label className="pb-2">credits</Label>
-                                                    <Select
-                                                        value={newCourse.credits}
-                                                        onValueChange={(val) => setNewCourse(prev => ({...prev, credits: val}))}
-                                                    >
-                                                        <SelectTrigger className="w-full">
-                                                            <SelectValue placeholder="credits" />
-                                                        </SelectTrigger>
-                                                        <SelectContent>
-                                                            <SelectGroup>
-                                                                <SelectItem value=" ">Credits</SelectItem>
-                                                                <SelectItem value="1">1</SelectItem>
-                                                                <SelectItem value="1.5">1.5</SelectItem>
-                                                                <SelectItem value="2">2</SelectItem>
-                                                                <SelectItem value="3">3</SelectItem>
-                                                                <SelectItem value="4">4</SelectItem>
-                                                                <SelectItem value="5">5</SelectItem>
-                                                                <SelectItem value="20">20</SelectItem>
-                                                            </SelectGroup>
-                                                        </SelectContent>
-                                                    </Select>
-                                                </div>
-                                            </div>
-                                        
                                         </div>
-                                        <DialogFooter className="flex flex-row justify-end">
-                                            <DialogClose asChild className="w-1/4">
-                                                <Button variant="outline">cancel</Button>
-                                            </DialogClose>
-                                            <DialogClose asChild className="w-1/4">
-                                                <Button onClick={handleNewCourse}>add</Button>
-                                            </DialogClose>
-                                        </DialogFooter>
-                                    </DialogContent>
-                                </form>
-                            </Dialog>
 
-                            
-                        </TabsContent>     
-                    ))
-                }
+                                        {/* On phones the primary action stays under the thumb. */}
+                                        <div className="sticky bottom-0 -mx-5 mt-8 bg-gradient-to-t from-background from-60% to-transparent px-5 pt-6 pb-[max(1rem,env(safe-area-inset-bottom))] sm:static sm:mx-0 sm:bg-none sm:p-0">
+                                            <Button size="lg" className="w-full sm:w-auto"
+                                                onClick={() => setCourseDialog({ open: true, mode: "add", semId: s.id })}>
+                                                <Plus aria-hidden />
+                                                add course
+                                            </Button>
+                                        </div>
+                                    </TabsContent>
+                                );
+                            })}
+                        </Tabs>
+                    )}
+                </main>
+            </div>
 
+            <SemesterDialog
+                open={semDialog.open}
+                onOpenChange={(open) => setSemDialog(prev => ({ ...prev, open }))}
+                mode={semDialog.mode}
+                initialName={editingSem?.name}
+                onSave={async (semName) => {
+                    if (editingSem) {
+                        await updateSemester({ id: editingSem.id, name: semName });
+                    } else {
+                        const created = await addSemester({ name: semName });
+                        if (created?.id) setActiveSem(created.id);
+                    }
+                    await load();
+                }}
+                onDelete={editingSem ? async () => { await deleteSemester({ id: editingSem.id }); await load(); } : undefined}
+            />
 
-
-            </Tabs>
-
+            <CourseDialog
+                open={courseDialog.open}
+                onOpenChange={(open) => setCourseDialog(prev => ({ ...prev, open }))}
+                mode={courseDialog.mode}
+                initial={courseInitial}
+                semesterName={courseSemName}
+                onSave={async (draft) => {
+                    if (editingCourse) {
+                        await updateCourse({ id: editingCourse.id, ...draft });
+                    } else {
+                        await addCourse({ sem: courseDialog.semId, ...draft });
+                    }
+                    await load();
+                }}
+                onDelete={editingCourse ? async () => { await deleteCourse({ id: editingCourse.id }); await load(); } : undefined}
+            />
         </div>
     )
 }

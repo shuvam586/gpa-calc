@@ -1,54 +1,44 @@
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { CREDIT_OPTIONS, GRADES } from "@/lib/grades"
 
-export function SemItem({ index, item, onChange }: { index: number, item: { select1: string, select2: string } , onChange: (index: number, field: "select1" | "select2", value: string) => void}) {
+export type SemRow = { grade: string, credits: string }
+
+/** One course row of the guest SGPA sheet: row number, grade, credits. */
+export function SemItem({ index, item, onChange }: { index: number, item: SemRow, onChange: (index: number, field: keyof SemRow, value: string) => void }) {
     return (
-        <div key={index} className="w-full grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-[2.25rem_1fr_1fr] items-center gap-3 border-b border-border py-2.5">
+            <span className="figure label-caps text-muted-foreground">{String(index + 1).padStart(2, "0")}</span>
             <Select
-                value={item.select1}
-                onValueChange={(val) => onChange(index, "select1", val)}
+                value={item.grade}
+                onValueChange={(val) => onChange(index, "grade", val)}
             >
-                <SelectTrigger className="w-full">
-                    <SelectValue placeholder="Grade" />
+                <SelectTrigger className="w-full" aria-label={`course ${index + 1} grade`}>
+                    <SelectValue placeholder="grade" />
                 </SelectTrigger>
                 <SelectContent>
                     <SelectGroup>
-                        <SelectItem value=" ">Grade</SelectItem>
-                        <SelectItem value="sgrade">S</SelectItem>
-                        <SelectItem value="agrade">A</SelectItem>
-                        <SelectItem value="bgrade">B</SelectItem>
-                        <SelectItem value="cgrade">C</SelectItem>
-                        <SelectItem value="dgrade">D</SelectItem>
-                        <SelectItem value="egrade">E</SelectItem>
-                        <SelectItem value="fgrade">F</SelectItem>
-                        <SelectItem value="ngrade">N</SelectItem>
+                        <SelectItem value=" ">grade</SelectItem>
+                        {GRADES.map(g => <SelectItem key={g} value={g}>{g}</SelectItem>)}
                     </SelectGroup>
                 </SelectContent>
             </Select>
 
             <Select
-                value={item.select2}
-                onValueChange={(val) => onChange(index, "select2", val)}
+                value={item.credits}
+                onValueChange={(val) => onChange(index, "credits", val)}
             >
-                <SelectTrigger className="w-full">
-                    <SelectValue placeholder="Credits" />
+                <SelectTrigger className="w-full" aria-label={`course ${index + 1} credits`}>
+                    <SelectValue placeholder="credits" />
                 </SelectTrigger>
                 <SelectContent>
                     <SelectGroup>
-                        <SelectItem value=" ">Credits</SelectItem>
-                        <SelectItem value="1cred">1</SelectItem>
-                        <SelectItem value="1_5cred">1.5</SelectItem>
-                        <SelectItem value="2cred">2</SelectItem>
-                        <SelectItem value="3cred">3</SelectItem>
-                        <SelectItem value="4cred">4</SelectItem>
-                        <SelectItem value="5cred">5</SelectItem>
-                        <SelectItem value="20cred">20</SelectItem>
+                        <SelectItem value=" ">credits</SelectItem>
+                        {CREDIT_OPTIONS.map(c => <SelectItem key={c} value={c}>{c}</SelectItem>)}
                     </SelectGroup>
                 </SelectContent>
             </Select>
         </div>
     )
 }
-
-
 
 export default SemItem;

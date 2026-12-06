@@ -16,8 +16,8 @@ export default defineConfig({
         short_name: 'gpa-calc',
         start_url: '/',
         display: 'standalone',
-        background_color: '#000000',
-        theme_color: '#0f172a', // change to match your Tailwind theme
+        background_color: '#faf6f5',
+        theme_color: '#faf6f5',
         icons: [
           {
             src: '/icon-192x192.png',

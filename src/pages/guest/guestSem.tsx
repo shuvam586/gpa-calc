@@ -1,89 +1,73 @@
-import SemItem from "@/components/SemItem";
+import SemItem, { type SemRow } from "@/components/SemItem";
+import GuestResult from "@/components/GuestResult";
+import PageTitle from "@/components/PageTitle";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card"
+import { computeGpa, countedCredits, formatCredits, formatGpa } from "@/lib/grades";
+import { revealResult } from "@/lib/utils";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
+
+const NUM_ITEMS = 10
 
 function GuestSem() {
-    const numItems = 10
+    const [sgpa, setSgpa] = useState<string>("–")
+    const [credits, setCredits] = useState<string | null>(null)
+    const [stale, setStale] = useState(false)
+    const [message, setMessage] = useState<string | null>(null)
+    const resultRef = useRef<HTMLDivElement>(null)
 
-    const [sgpa, setSgpa] = useState('0.0')
-
-    const [selections, setSelections] = useState(
-        Array.from({ length: numItems }, () => ({ select1: " ", select2: " " }))
+    const [selections, setSelections] = useState<SemRow[]>(
+        Array.from({ length: NUM_ITEMS }, () => ({ grade: " ", credits: " " }))
     )
 
-    const handleChange = (index: number, field: "select1" | "select2", value: string) => {
-        const updated = [...selections]
-        updated[index][field] = value
-        setSelections(updated)
+    const handleChange = (index: number, field: keyof SemRow, value: string) => {
+        setSelections(prev => prev.map((row, i) => i === index ? { ...row, [field]: value } : row))
+        if (sgpa !== "–") setStale(true)
+        setMessage(null)
     }
 
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        // console.log("crazzyyyyy");
-        // console.log(selections);
-        const credToAc: Record<string, number> = {
-            " ": -1,
-            "1cred": 1,
-            "1_5cred": 1.5,
-            "2cred": 2,
-            "3cred": 3,
-            "4cred": 4,
-            "5cred": 5,
-            "20cred": 20,
-        }
-        const gradeToAc: Record<string, number> = {
-            " ": -1,
-            "sgrade": 10,
-            "agrade": 9,
-            "bgrade": 8,
-            "cgrade": 7,
-            "dgrade": 6,
-            "egrade": 5,
-            "fgrade": 0,
-            "ngrade": 0,
-        } 
-        var weightedCreds = 0;
-        var normalCreds = 0;
-
-        for(const [key, value] of Object.entries(selections)) {
-            console.log(key);
-            if (value.select1 && value.select2) {
-                if (!(gradeToAc[value.select1]==-1 || credToAc[value.select1]==-1)) {
-                    weightedCreds += gradeToAc[value.select1] * credToAc[value.select2];
-                    normalCreds += credToAc[value.select2];
-                }
-            };
-        }
-
-        var sgpacomputed = (weightedCreds/normalCreds).toFixed(2); 
-        setSgpa(sgpacomputed);
-
+        const gpa = computeGpa(selections)
+        setSgpa(formatGpa(gpa))
+        setCredits(gpa === null ? null : formatCredits(countedCredits(selections)))
+        setStale(false)
+        setMessage(gpa === null ? "pick a grade and credits for at least one course." : null)
+        revealResult(resultRef.current)
     }
 
     return (
-        <form onSubmit={handleSubmit} className="w-screen h-[90vh] max-w-[600px] mx-auto p-6 flex flex-col gap-4">
-            <div className="h-full grid place-items-center">
-                <p className="text-3xl font-bold">semester gpa 🍕🍕</p>
+        <form onSubmit={handleSubmit} className="mx-auto min-h-dvh max-w-[1200px] px-5 pb-16 sm:px-8">
+            <PageTitle title="semester gpa" backTo="/guest" trail="guest · sgpa" />
+
+            <div className="grid grid-cols-1 gap-12 lg:grid-cols-12 lg:gap-8">
+                <section aria-label="courses" className="lg:col-span-7">
+                    <div className="grid grid-cols-[2.25rem_1fr_1fr] gap-3 border-b border-foreground pb-2 label-caps">
+                        <span>no.</span><span>grade</span><span>credits</span>
+                    </div>
+                    {selections.map((item, index) => (
+                        <SemItem key={index} index={index} item={item} onChange={handleChange} />
+                    ))}
+                </section>
+
+                <aside className="lg:col-span-4 lg:col-start-9">
+                    <GuestResult
+                        ref={resultRef}
+                        className="mt-4 mb-12 lg:sticky lg:top-10 lg:mt-0"
+                        label="sgpa"
+                        value={sgpa}
+                        credits={credits}
+                        stale={stale}
+                        message={message}
+                        action={<Button type="submit" size="lg" className="w-full">look up</Button>}
+                    />
+                </aside>
             </div>
 
-            <div className="flex flex-col gap-4">
-
-                {selections.map((item, index) => (
-                    <SemItem index={index} item={item} onChange={handleChange} />
-                ))}
-
+            {/* On phones "look up" stays under the thumb. */}
+            <div className="sticky bottom-0 z-10 -mx-5 mt-10 bg-gradient-to-t from-background from-60% to-transparent px-5 pt-6 pb-[max(1rem,env(safe-area-inset-bottom))] sm:-mx-8 sm:px-8 lg:hidden">
+                <Button type="submit" size="lg" className="w-full">look up</Button>
             </div>
-
-            <Button type="submit" className="w-full">Look Up</Button>
-
-            <Card className="h-9/10 grid place-items-center">
-                <CardContent className="grid place-items-center">
-                    <p className="text-7xl font-semibold">{sgpa}</p>
-                </CardContent>
-            </Card>
-
         </form>
     )
 }
